@@ -8,20 +8,46 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
+# የቻናሎች እና የVIP ኮርስ የግል ሊንኮች
 MOVIES_CHANNEL_URL = "https://t.me/et_hub_movies"
 FOREX_CHANNEL_URL = "https://t.me/et_hub_forex"
 COURSE_INVITE_URL = "https://t.me/+YOUR_PRIVATE_COURSE_INVITE"
+SUPPORT_CONTACT_URL = "https://t.me/et_hub_support"
 
-# የክፍያ መረጃ (የራስህን ትክክለኛ ዝርዝር አስገባ)
+# የክፍያ እና የድጋፍ መረጃ
+TELEBIRR_PHONE = "0904939135"
 PAYMENT_INFO_TEXT = (
     "🎓 ET Hub Forex Course (VIP)\n"
     "• ይዘት: Market Structure, Price Action, Risk Management\n"
-    "• ክፍያ: [ዋጋ እና የክፍያ መንገድ እዚህ አስገባ]\n\n"
-    "ከከፈሉ በኋላ የክፍያ ማረጋገጫ/መለያ ቁጥር (Ref) በዚህ ቻት ይላኩ።\n"
-    "ማረጋገጫው ሲረጋገጥ የኮርሱ መዳረሻ ይላክልዎታል።"
+    "• Telebirr: 0904939135 (ሌሎች የክፍያ አማራጮች ካሉ በድጋፍ ቡድን ያረጋግጡ)\n\n"
+    "📸 የክፍያ ማረጋገጫ አቀራረብ:\n"
+    "1. ክፍያውን ከፈጸሙ በኋላ የክፍያ ስክሪንሾት (Photo) በዚህ ቻት ይላኩ።\n"
+    "2. ከፈለጉ ከፎቶው ጋር Transaction Ref / ጽሑፍ ያክሉ።\n"
+    "3. የድጋፍ ቡድን (Support Team) ማረጋገጫውን ሲያጸድቅ የኮርሱ ሊንክ ይደርስዎታል።"
 )
 
-# በዚህ session ውስጥ የጠየቁ ተጠቃሚዎችን ለመከታተል (ለቋሚ ማከማቻ DB/Sheet ይጠቀሙ)
+SUPPORT_TEXT = (
+    "🛠️ ET Hub Support Team (የድጋፍ ቡድን)\n"
+    "• ስክሪንሾት ወይም የክፍያ ጥያቄ ካለ በዚህ ቦት ቀጥታ ፎቶ/ጽሑፍ ይላኩ።\n"
+    "• Telebirr: 0904939135\n"
+    "• ማረጋገጫ ሲጠናቀቅ የVIP ኮርስ መዳረሻ በራሱ ይላካል።"
+)
+
+MOVIES_LIST_TEXT = (
+    "🎬 የተመረጡ የፊልም ዝርዝሮች (ET Hub):\n"
+    "1. Action & Thriller — ከፍተኛ ውጥረት ያላቸው ምርጫዎች\n"
+    "2. History & Documentary — ታሪካዊ ክስተቶች እና የዓለም ባህሎች\n"
+    "3. Drama & Series — ለቤተሰብ እና ለዕረፍት የሚመቹ"
+)
+
+FOREX_BASICS_TEXT = (
+    "📈 የፎረክስ መሠረታዊ ማስታወሻ (ለትምህርት ብቻ):\n"
+    "• Market Structure: የገበያውን አቅጣጫ መረዳት\n"
+    "• Risk Management: የኪሳራ ገደብ መጠበቅ\n"
+    "• Discipline: በዕቅድ መስራት\n\n"
+    "⚠️ ይህ መረጃ የግብይት ምክር ወይም ሲግናል አይደለም።"
+)
+
 pending_users: set[int] = set()
 approved_users: set[int] = set()
 
@@ -45,6 +71,30 @@ async def send_message(chat_id: int | str, text: str, reply_markup: dict | None 
         print(f"send_message error: {exc}")
 
 
+async def send_photo(
+    chat_id: int | str,
+    photo_file_id: str,
+    caption: str = "",
+    reply_markup: dict | None = None,
+):
+    if not BOT_TOKEN:
+        return
+    payload = {
+        "chat_id": chat_id,
+        "photo": photo_file_id,
+        "caption": caption,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(f"{TELEGRAM_API}/sendPhoto", json=payload)
+            resp.raise_for_status()
+    except Exception as exc:
+        print(f"send_photo error: {exc}")
+
+
 async def answer_callback(callback_query_id: str, text: str = ""):
     if not BOT_TOKEN:
         return
@@ -66,11 +116,42 @@ def main_menu_keyboard() -> dict:
                 {"text": "📈 Forex", "callback_data": "forex"},
             ],
             [
-                {"text": "🎓 Forex Course (VIP)", "callback_data": "course"},
+                {"text": "🎓 VIP Forex Course", "callback_data": "course"},
             ],
             [
+                {"text": "🛠️ Support Team", "callback_data": "support"},
                 {"text": "ℹ️ Help", "callback_data": "help"},
             ],
+        ]
+    }
+
+
+def movies_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "📋 የፊልም ዝርዝር እይ", "callback_data": "movies_list"}],
+            [{"text": "📺 የፊልም ቻናል ክፈት", "url": MOVIES_CHANNEL_URL}],
+            [{"text": "⬅️ ወደ ዋና ምናሌ", "callback_data": "back_main"}],
+        ]
+    }
+
+
+def forex_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "📚 መሠረታዊ ትምህርት እይ", "callback_data": "forex_basics"}],
+            [{"text": "📊 የትምህርት ቻናል ክፈት", "url": FOREX_CHANNEL_URL}],
+            [{"text": "🎓 VIP ኮርስ ይመልከቱ", "callback_data": "course"}],
+            [{"text": "⬅️ ወደ ዋና ምናሌ", "callback_data": "back_main"}],
+        ]
+    }
+
+
+def support_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "💬 የድጋፍ ቻናል/አካውንት", "url": SUPPORT_CONTACT_URL}],
+            [{"text": "⬅️ ወደ ዋና ምናሌ", "callback_data": "back_main"}],
         ]
     }
 
@@ -87,7 +168,7 @@ def admin_approve_keyboard(user_id: int) -> dict:
     return {
         "inline_keyboard": [
             [
-                {"text": "✅ አጽድቅ (Approve)", "callback_data": f"approve:{user_id}"},
+                {"text": "✅ አጽድቅ", "callback_data": f"approve:{user_id}"},
                 {"text": "❌ ውድቅ አድርግ", "callback_data": f"reject:{user_id}"},
             ]
         ]
@@ -120,83 +201,4 @@ async def webhook(request: Request):
                 await send_message(chat_id, "ይህንን ቁልፍ መጠቀም የሚችለው አስተዳዳሪው ብቻ ነው።")
                 return {"ok": True}
 
-            action, target_str = cb_data.split(":", 1)
-            target_id = int(target_str)
-            pending_users.discard(target_id)
-
-            if action == "approve":
-                approved_users.add(target_id)
-                await send_message(
-                    target_id,
-                    f"🎉 ክፍያዎ ተረጋግጧል! የForex ኮርስ መዳረሻ:\n{COURSE_INVITE_URL}",
-                )
-                await send_message(chat_id, f"✅ ተጠቃሚ {target_id} ጸድቋል።")
-            else:
-                await send_message(
-                    target_id,
-                    "❌ የክፍያ ማረጋገጫዎ አልተሳካም። እባክዎ ትክክለኛ መረጃ ይላኩ ወይም እንደገና ይሞክሩ።",
-                )
-                await send_message(chat_id, f"❌ ተጠቃሚ {target_id} ተቀባይነት አላገኘም።")
-            return {"ok": True}
-
-        if cb_data == "movies":
-            await send_message(
-                chat_id,
-                f"🎬 ET Hub Movies:\nቻናል: {MOVIES_CHANNEL_URL}",
-                reply_markup=back_keyboard(),
-            )
-        elif cb_data == "forex":
-            await send_message(
-                chat_id,
-                f"📈 ET Hub Forex:\nየትምህርት ቻናል: {FOREX_CHANNEL_URL}",
-                reply_markup=back_keyboard(),
-            )
-        elif cb_data == "course":
-            if chat_id in approved_users:
-                await send_message(
-                    chat_id,
-                    f"✅ ቀድሞ ተረጋግጠዋል። የኮርሱ ሊንክ:\n{COURSE_INVITE_URL}",
-                    reply_markup=back_keyboard(),
-                )
-            else:
-                pending_users.add(chat_id)
-                await send_message(chat_id, PAYMENT_INFO_TEXT, reply_markup=back_keyboard())
-        elif cb_data == "help":
-            await send_message(
-                chat_id,
-                "ℹ️ ትዕዛዞች:\n/start - ዋና ምናሌ\n/help - እገዛ\nለVIP ኮርስ ቁልፉን ተጭነው የክፍያ ማረጋገጫ ይላኩ።",
-                reply_markup=back_keyboard(),
-            )
-        else:
-            await send_message(
-                chat_id,
-                "እንኳን ወደ ET Hub Movies & Forex በደህና መጡ!",
-                reply_markup=main_menu_keyboard(),
-            )
-        return {"ok": True}
-
-    message = data.get("message") or data.get("edited_message")
-    if not message:
-        return {"ok": True}
-
-    chat_id = message["chat"]["id"]
-    username = message.get("from", {}).get("username") or "no_username"
-    text = (message.get("text") or "").strip()
-
-    if text == "/start":
-        await send_message(
-            chat_id,
-            "እንኳን ወደ ET Hub Movies & Forex በደህና መጡ! ከታች ይምረጡ፦",
-            reply_markup=main_menu_keyboard(),
-        )
-    elif text == "/help":
-        await send_message(
-            chat_id,
-            "ℹ️ /start - ዋና ምናሌ\n/help - እገዛ",
-            reply_markup=back_keyboard(),
-        )
-    else:
-        if chat_id in pending_
-
-
-
+            action, target_str
