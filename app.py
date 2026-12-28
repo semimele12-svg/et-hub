@@ -1,309 +1,219 @@
-import logging
+import json
 import os
-from typing import Dict, Any
+import telebot
+from telebot import types
+from google import genai
 
-import httpx
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+# ከRender Environment የሚነበቡ ቁልፎች (በኮድ ውስጥ አትቀይር)
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "0"))
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("et-hub-bot")
+if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
+    raise ValueError("TELEGRAM_TOKEN ወይም GEMINI_API_KEY በRender Environment ውስጥ አልተሞላም።")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
+bot = telebot.TeleBot(TELEGRAM_TOKEN)
+client = genai.Client(api_key=GEMINI_API_KEY)
 
-TELEBIRR_PHONE = "0904939135"
-SUPPORT_PHONE = "0709015359"
-COURSE_PRICE_ETB = "1,000"
+STORE_CONTACT = "0954115969"
+STORE_LOCATION = "ልደታ ከከፍተኛው ፍ/ቤት ፊት ለፊት ፖስት የገበያ ማዕከል 1ኛ ፎቅ ሱቅ ቁ 120B"
+STORE_CHANNEL = "@labanaattire"
+PRODUCTS_FILE = "products.json"
 
-COURSE_INVITE_URL = os.getenv("COURSE_INVITE_URL", "https://t.me/+REPLACE_VIP_COURSE_LINK").strip()
-FOREX_CHANNEL_URL = os.getenv("FOREX_CHANNEL_URL", "https://t.me/+REPLACE_FOREX_CHANNEL_LINK").strip()
-SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/et_hub_support").strip()
+DEFAULT_PRODUCTS = {
+    "olive_khaki_pants": {
+        "category": "pants",
+        "title": "Olive-Khaki Pants (ሱሪ)",
+        "price": "6,000 ብር",
+        "sizes": "30 - 38",
+        "status": "available",
+        "photos": ["1000060618.jpg", "1000060619.jpg"],
+        "note": "ከነተራ / ዝርዝር ዲዛይን በፎቶ",
+    },
+    "pastel_pink_polo": {
+        "category": "shirts",
+        "title": "Pastel Pink - Linen Weave POLO Shirt (Made in Turkey)",
+        "price": "7,000 ብር",
+        "sizes": "S - 2XL",
+        "status": "available",
+        "photos": ["1000060620.jpg"],
+        "note": "ሸሚዝ / ፖሎ",
+    },
+    "quarter_zip": {
+        "category": "quarter_zip",
+        "title": "Ribbed Cable-Knit Quarter Zips (Made in Turkey)",
+        "price": "በ@labanaattires ይጠይቁ",
+        "sizes": "S - 2XL (Black & White)",
+        "status": "available",
+        "photos": ["1000060621.jpg"],
+        "note": "NEW DROP",
+    },
+    "mule_loafers": {
+        "category": "shoes",
+        "title": "Slip-on Mule Loafers (ጫማ)",
+        "price": "በ@labanaattires ይጠይቁ",
+        "sizes": "ለማረጋገጥ ይጠይቁ",
+        "status": "available",
+        "photos": ["1000060622.jpg", "1000060623.jpg"],
+        "note": "ጫማ",
+    },
+}
 
-TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}" if BOT_TOKEN else ""
+user_orders = {}
 
-# In-memory state (resets on restart)
-pending_users: Dict[int, Dict[str, Any]] = {}
-approved_users: set[int] = set()
+def load_products():
+    if not os.path.exists(PRODUCTS_FILE):
+        save_products(DEFAULT_PRODUCTS)
+    with open(PRODUCTS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
 
-app = FastAPI(title="ET Hub Forex VIP Bot")
+def save_products(data):
+    with open(PRODUCTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
+def send_product(chat_id, key):
+    products = load_products()
+    item = products.get(key)
+    if not item:
+        bot.send_message(chat_id, "ምርቱ አልተገኘም።")
+        return
 
-@app.get("/")
-async def home_get():
-    return {"status": "ok", "service": "et-hub-forex-vip"}
-
-
-@app.head("/")
-async def home_head():
-    return {"status": "ok"}
-
-
-def main_menu_keyboard() -> Dict[str, Any]:
-    return {
-        "keyboard": [
-            [{"text": "💎 Forex VIP Course (1,000 ETB)"}],
-            [{"text": "📊 Free Forex Channel"}, {"text": "📞 Support Team"}],
-            [{"text": "ℹ️ How It Works"}],
-        ],
-        "resize_keyboard": True,
-        "input_field_placeholder": "ምርጫዎን ይምረጡ...",
-    }
-
-
-def vip_menu_keyboard() -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [{"text": "💳 Pay via Telebirr (1,000 ETB)", "callback_data": "vip_pay"}],
-            [{"text": "📞 Support (0709015359)", "url": SUPPORT_URL}],
-        ]
-    }
-
-
-def admin_decision_keyboard(user_id: int) -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "✅ አጽድቅ (Approve)", "callback_data": f"approve:{user_id}"},
-                {"text": "❌ ውድቅ አድርግ (Reject)", "callback_data": f"reject:{user_id}"},
-            ]
-        ]
-    }
-
-
-async def tg_post(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    if not TELEGRAM_API:
-        logger.error("BOT_TOKEN is missing.")
-        return {"ok": False, "error": "missing_token"}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(f"{TELEGRAM_API}/{method}", json=payload)
-        data = resp.json()
-        if not data.get("ok"):
-            logger.error("Telegram API %s failed: %s", method, data)
-        return data
-
-
-async def send_message(
-    chat_id: int | str,
-    text: str,
-    reply_markup: Dict[str, Any] | None = None,
-    disable_web_page_preview: bool = True,
-) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": disable_web_page_preview,
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return await tg_post("sendMessage", payload)
-
-
-async def forward_photo(
-    chat_id: int | str,
-    photo_file_id: str,
-    caption: str,
-    reply_markup: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {
-        "chat_id": chat_id,
-        "photo": photo_file_id,
-        "caption": caption,
-        "parse_mode": "HTML",
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return await tg_post("sendPhoto", payload)
-
-
-async def answer_callback(callback_query_id: str, text: str = "", show_alert: bool = False) -> None:
-    await tg_post(
-        "answerCallbackQuery",
-        {
-            "callback_query_id": callback_query_id,
-            "text": text,
-            "show_alert": show_alert,
-        },
+    status_label = "✅ አለ (Available)" if item["status"] == "available" else "❌ ተሸጧል (Sold)"
+    caption = (
+        f"🆕 {item['title']}\n"
+        f"🛍 ዋጋ: {item['price']}\n"
+        f"📏 ሳይዝ/ዝርዝር: {item['sizes']}\n"
+        f"📌 ሁኔታ: {status_label}\n"
+        f"📞 {STORE_CONTACT}\n"
+        f"📍 {STORE_LOCATION}\n"
+        f"{STORE_CHANNEL}"
     )
 
-
-def format_welcome(first_name: str) -> str:
-    return (
-        f"✨ <b>ET HUB FOREX VIP</b> ✨\n"
-        f"ሰላም <b>{first_name}</b>! እንኳን ወደ <b>Forex VIP Course</b> በደህና መጡ።\n\n"
-        f"<blockquote>"
-        f"📌 አገልግሎት: <b>Forex VIP Course ብቻ</b>\n"
-        f"💰 ክፍያ: <b>{COURSE_PRICE_ETB} ብር</b>\n"
-        f"📲 Telebirr: <code>{TELEBIRR_PHONE}</code>\n"
-        f"📞 Support: <code>{SUPPORT_PHONE}</code>"
-        f"</blockquote>\n\n"
-        f"ክፍያዎ ሲረጋገጥ የግል የVIP ኮርስ ሊንክ ወዲያው ይደርስዎታል።"
-    )
-
-
-def format_vip_details() -> str:
-    return (
-        f"💎 <b>ET HUB FOREX VIP COURSE</b>\n\n"
-        f"<blockquote>"
-        f"• Market Structure &amp; Price Action\n"
-        f"• Risk Management &amp; Trade Execution\n"
-        f"• 💵 ክፍያ: <b>{COURSE_PRICE_ETB} ብር</b>\n"
-        f"• 📲 Telebirr: <code>{TELEBIRR_PHONE}</code>\n"
-        f"• 📞 Support Team: <code>{SUPPORT_PHONE}</code>"
-        f"</blockquote>\n\n"
-        f"1️⃣ <b>{COURSE_PRICE_ETB} ብር</b> በTelebirr (<code>{TELEBIRR_PHONE}</code>) ይላኩ።\n"
-        f"2️⃣ የክፍያ ስክሪንሾት (Photo) እዚህ ቻት ላይ ይላኩ።\n"
-        f"3️⃣ ማረጋገጫ ሲሰጥ የVIP ኮርስ ሊንክ ይደርስዎታል።"
-    )
-
-
-@app.post("/webhook")
-async def telegram_webhook(request: Request):
-    update = await request.json()
-
-    if "callback_query" in update:
-        cb = update["callback_query"]
-        cb_id = cb["id"]
-        data = cb.get("data", "")
-        from_user = cb.get("from", {})
-        actor_id = from_user.get("id")
-        chat_id = cb["message"]["chat"]["id"]
-
-        if data == "vip_pay":
-            await answer_callback(cb_id, "የክፍያ መመሪያ ተልኳል")
-            await send_message(chat_id, format_vip_details())
-            return JSONResponse({"ok": True})
-
-        if data.startswith("approve:") or data.startswith("reject:"):
-            if str(actor_id) != ADMIN_CHAT_ID:
-                await answer_callback(cb_id, "ይህን ማጽደቅ የሚችለው አስተዳዳሪ ብቻ ነው።", show_alert=True)
-                return JSONResponse({"ok": True})
-
-            action, target_str = data.split(":", 1)
-            target_id = int(target_str)
-
-            if action == "approve":
-                approved_users.add(target_id)
-                pending_users.pop(target_id, None)
-                await answer_callback(cb_id, "ጸድቋል ✅")
-                await send_message(
-                    chat_id,
-                    f"✅ ተጠቃሚ <code>{target_id}</code> ጸድቆ የVIP ሊንክ ተልኮለታል።",
-                )
-                await send_message(
-                    target_id,
-                    f"🎉 <b>ክፍያዎ ተረጋግጧል!</b>\n\n"
-                    f"<blockquote>"
-                    f"🔗 የVIP Forex Course ሊንክ:\n"
-                    f"<a href=\"{COURSE_INVITE_URL}\">እዚህ በመጫን ይግቡ</a>"
-                    f"</blockquote>\n"
-                    f"📞 Support: <code>{SUPPORT_PHONE}</code>",
-                )
+    photos = [p for p in item.get("photos", []) if os.path.exists(p)]
+    if len(photos) > 1:
+        media = []
+        opened = []
+        for idx, p in enumerate(photos):
+            f = open(p, "rb")
+            opened.append(f)
+            if idx == 0:
+                media.append(types.InputMediaPhoto(f, caption=caption))
             else:
-                pending_users.pop(target_id, None)
-                await answer_callback(cb_id, "ተቀባይነት አላገኘም ❌")
-                await send_message(
-                    chat_id,
-                    f"❌ ተጠቃሚ <code>{target_id}</code> ውድቅ ተደርጓል።",
-                )
-                await send_message(
-                    target_id,
-                    f"❌ <b>የክፍያ ማረጋገጫዎ አልተሳካም።</b>\n"
-                    f"እባክዎ ግልጽ ስክሪንሾት እንደገና ይላኩ ወይም Support ያነጋግሩ: <code>{SUPPORT_PHONE}</code>",
-                )
-            return JSONResponse({"ok": True})
-
-    message = update.get("message")
-    if not message:
-        return JSONResponse({"ok": True})
-
-    chat_id = message["chat"]["id"]
-    user = message.get("from", {})
-    user_id = user.get("id")
-    first_name = user.get("first_name", "Member")
-    username = user.get("username")
-    username_text = f"@{username}" if username else "No username"
-
-    # Handle payment screenshot photo
-    photos = message.get("photo")
-    if photos:
-        best_photo = photos[-1]["file_id"]
-        caption_user = message.get("caption", "")
-        pending_users[user_id] = {"username": username_text, "caption": caption_user}
-
-        await send_message(
-            chat_id,
-            f"⏳ <b>የክፍያ ስክሪንሾትዎ ደርሶናል።</b>\n"
-            f"የድጋፍ ቡድን (<code>{SUPPORT_PHONE}</code>) ሲያረጋግጥ የVIP ኮርስ ሊንክ ይደርስዎታል።",
-            reply_markup=main_menu_keyboard(),
-        )
-
-        admin_caption = (
-            f"🔔 <b>አዲስ የVIP ክፍያ ማረጋገጫ</b>\n\n"
-            f"<blockquote>"
-            f"👤 ስም: <b>{first_name}</b> ({username_text})\n"
-            f"🆔 User ID: <code>{user_id}</code>\n"
-            f"💰 ክፍያ: <b>{COURSE_PRICE_ETB} ብር</b>\n"
-            f"📝 ማስታወሻ: {caption_user or 'የለም'}"
-            f"</blockquote>"
-        )
-
-        if ADMIN_CHAT_ID:
-            await forward_photo(
-                ADMIN_CHAT_ID,
-                best_photo,
-                admin_caption,
-                reply_markup=admin_decision_keyboard(user_id),
-            )
-        else:
-            logger.warning("ADMIN_CHAT_ID is not set; cannot route approval buttons.")
-            await send_message(
-                chat_id,
-                f"⚠️ ማሳሰቢያ: የአስተዳዳሪ ID ስላልተዋቀረ Support ያነጋግሩ: <code>{SUPPORT_PHONE}</code>",
-            )
-        return JSONResponse({"ok": True})
-
-    text = (message.get("text") or "").strip()
-
-    if text in ("/start", "⬅️ ወደ ዋና ምናሌ"):
-        await send_message(chat_id, format_welcome(first_name), reply_markup=main_menu_keyboard())
-    elif text in ("💎 Forex VIP Course (1,000 ETB)", "/vip"):
-        await send_message(chat_id, format_vip_details(), reply_markup=vip_menu_keyboard())
-    elif text == "📊 Free Forex Channel":
-        await send_message(
-            chat_id,
-            f"📊 <b>Free Forex Channel</b>\n"
-            f"<a href=\"{FOREX_CHANNEL_URL}\">ቻናሉን ይቀላቀሉ</a>",
-            reply_markup=main_menu_keyboard(),
-        )
-    elif text == "📞 Support Team":
-        await send_message(
-            chat_id,
-            f"📞 <b>Support Team</b>\n"
-            f"<blockquote>"
-            f"ስልክ / መገናኛ: <code>{SUPPORT_PHONE}</code>\n"
-            f"Telebirr: <code>{TELEBIRR_PHONE}</code>"
-            f"</blockquote>\n"
-            f"<a href=\"{SUPPORT_URL}\">ቀጥታ Support ክፈት</a>",
-            reply_markup=main_menu_keyboard(),
-        )
-    elif text == "ℹ️ How It Works":
-        await send_message(
-            chat_id,
-            f"ℹ️ <b>የአሰራር ቅደም ተከተል</b>\n"
-            f"1. <b>Forex VIP Course</b> ክፍያ <b>{COURSE_PRICE_ETB} ብር</b> በTelebirr (<code>{TELEBIRR_PHONE}</code>) ይክፈሉ።\n"
-            f"2. ስክሪንሾት በዚህ ቻት ይላኩ።\n"
-            f"3. ሲረጋገጥ የVIP ሊንክ ይደርስዎታል።\n"
-            f"4. ጥያቄ ካለዎት: <code>{SUPPORT_PHONE}</code>",
-            reply_markup=main_menu_keyboard(),
-        )
+                media.append(types.InputMediaPhoto(f))
+        bot.send_media_group(chat_id, media)
+        for f in opened:
+            f.close()
+    elif len(photos) == 1:
+        with open(photos[0], "rb") as f:
+            bot.send_photo(chat_id, f, caption=caption)
     else:
-        await send_message(
-            chat_id,
-            f"✨ እባክዎ ከታች ካለው ምናሌ ይምረጡ ወይም የክፍያ ስክሪንሾት ይላኩ።\n"
-            f"📞 Support: <code>{SUPPORT_PHONE}</code>",
-            reply_markup=main_menu_keyboard(),
-        )
+        bot.send_message(chat_id, caption)
 
-    return JSONResponse({"ok": True})
+@bot.message_handler(commands=["start"])
+def start(message):
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    markup.row("👖 ሱሪ (Pants)", "👔 ሸሚዝ (Shirts)")
+    markup.row("🧥 ኳርተር ዚፕ", "👞 ጫማ (Shoes)")
+    markup.row("📦 ትዕዛዝ ስጥ", "📍 አድራሻ / ስልክ")
+    bot.send_message(
+        message.chat.id,
+        "ሰላም! የLabana Attire የናሙና AI ቦት ነው። የሚፈልጉትን ምድብ ይምረጡ፦",
+        reply_markup=markup,
+    )
+
+@bot.message_handler(commands=["setprice"])
+def set_price(message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 3:
+        bot.reply_to(message, "አጠቃቀም: /setprice <key> <አዲስ_ዋጋ>")
+        return
+    key, new_price = parts[1], parts[2]
+    products = load_products()
+    if key not in products:
+        bot.reply_to(message, f"'{key}' አልተገኘም።")
+        return
+    products[key]["price"] = new_price
+    save_products(products)
+    bot.reply_to(message, f"የ{key} ዋጋ ወደ '{new_price}' ተቀይሯል።")
+
+@bot.message_handler(commands=["sold", "available"])
+def set_status(message):
+    if message.from_user.id != ADMIN_CHAT_ID:
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "አጠቃቀም: /sold <key> ወይም /available <key>")
+        return
+    key = parts[1].strip()
+    products = load_products()
+    if key not in products:
+        bot.reply_to(message, f"'{key}' አልተገኘም።")
+        return
+    products[key]["status"] = "sold" if message.text.startswith("/sold") else "available"
+    save_products(products)
+    bot.reply_to(message, f"የ{key} ሁኔታ ወደ '{products[key]['status']}' ተቀይሯል።")
+
+@bot.message_handler(func=lambda m: m.text == "👖 ሱሪ (Pants)")
+def show_pants(message):
+    send_product(message.chat.id, "olive_khaki_pants")
+
+@bot.message_handler(func=lambda m: m.text == "👔 ሸሚዝ (Shirts)")
+def show_shirts(message):
+    send_product(message.chat.id, "pastel_pink_polo")
+
+@bot.message_handler(func=lambda m: m.text == "🧥 ኳርተር ዚፕ")
+def show_zip(message):
+    send_product(message.chat.id, "quarter_zip")
+
+@bot.message_handler(func=lambda m: m.text == "👞 ጫማ (Shoes)")
+def show_shoes(message):
+    send_product(message.chat.id, "mule_loafers")
+
+@bot.message_handler(func=lambda m: m.text == "📍 አድራሻ / ስልክ")
+def show_location(message):
+    bot.send_message(
+        message.chat.id,
+        f"📍 {STORE_LOCATION}\n📞 {STORE_CONTACT}\n📣 {STORE_CHANNEL}",
+    )
+
+@bot.message_handler(func=lambda m: m.text == "📦 ትዕዛዝ ስጥ")
+def start_order(message):
+    user_orders[message.chat.id] = {"step": "item"}
+    bot.send_message(message.chat.id, "የትኛውን ምርት ማዘዝ ይፈልጋሉ? (ለምሳሌ፡ Olive-Khaki Pants ወይም Pastel Pink Polo)")
+
+@bot.message_handler(func=lambda m: m.chat.id in user_orders)
+def order_flow(message):
+    state = user_orders[message.chat.id]
+    if state["step"] == "item":
+        state["item"] = message.text
+        state["step"] = "details"
+        bot.send_message(message.chat.id, "ስም፣ ሳይዝ፣ ስልክ እና የዴሊቨሪ አድራሻዎን ይላኩ።")
+    elif state["step"] == "details":
+        msg = (
+            "📥 አዲስ የናሙና ትዕዛዝ (Labana Attire)\n"
+            f"ምርት: {state['item']}\n"
+            f"ዝርዝር: {message.text}\n"
+            f"ከ: @{message.from_user.username or message.from_user.id}"
+        )
+        if ADMIN_CHAT_ID:
+            bot.send_message(ADMIN_CHAT_ID, msg)
+        bot.send_message(message.chat.id, "ትዕዛዝዎ ተመዝግቧል! በቅርቡ እናረጋግጣለን።")
+        del user_orders[message.chat.id]
+
+@bot.message_handler(func=lambda m: True)
+def ai_fallback(message):
+    try:
+        prompt = (
+            f"አንተ የLabana Attire ({STORE_CHANNEL}) ረዳት ነህ። "
+            f"አድራሻ: {STORE_LOCATION}፣ ስልክ: {STORE_CONTACT}። "
+            f"በአጭሩ በአማርኛ መልስ። ጥያቄ: {message.text}"
+        )
+        res = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        bot.reply_to(message, res.text)
+    except Exception:
+        bot.reply_to(message, f"እባክዎ በ{STORE_CONTACT} ወይም በ{STORE_CHANNEL} ያረጋግጡ።")
+
+load_products()
+bot.infinity_polling()
